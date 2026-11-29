@@ -88,6 +88,7 @@ pushes a full per-player state snapshot after every change (and on reconnect).
 - **Schema:** `create_all` at startup instead of migrations (Alembic would be the next step).
   Messages/votes reference `(session_id, slot)` rather than participant rows to keep queries simple.
 - **Rate limiting:** only a 1 message/second cooldown per participant (no per-IP limits).
+- **Bots can be recognised by behaviour** (rule-based, no LLM); the server only guarantees that no human/AI flag is ever sent to a browser.
 - **Not done (time box):** profanity filtering, tests for the WebSocket layer,
   cleanup of finished games from memory, i18n.
 
