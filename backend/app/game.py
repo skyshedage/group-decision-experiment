@@ -202,13 +202,6 @@ class Game:
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        # a vote accepted just before the deadline may still be writing to the database:
-        # wait for it so the stored votes and the tally used for the results agree
-        if self.inflight:
-            try:
-                await asyncio.wait_for(self.idle.wait(), 3)
-            except asyncio.TimeoutError:
-                log.warning("vote save still running after the deadline")
 
     async def vote_phase(self):
         self.all_voted.clear()
@@ -222,6 +215,13 @@ class Game:
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        # a vote accepted just before the deadline may still be writing to the database:
+        # wait for it so the stored votes and the tally used for the results agree
+        if self.inflight:
+            try:
+                await asyncio.wait_for(self.idle.wait(), 3)
+            except asyncio.TimeoutError:
+                log.warning("vote save still running after the deadline")
 
     async def bot_chat(self, slot: int):
         bot = self.bots[slot]
