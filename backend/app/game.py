@@ -19,12 +19,24 @@ SLOTS = list(range(PLAYERS))
 MAX_LEN = 280
 CHAT_COOLDOWN = 1.0  # seconds between messages from one participant
 SEND_TIMEOUT = 2.0   # a slow socket must not stall the game loop
+VOTE_SAVE_GRACE = 3.0  # after the vote deadline, wait this long for votes that are still being saved
 
 
 async def _save(*objs):
     async with SessionLocal() as s:
         s.add_all(objs)
         await s.commit()
+
+
+async def _discard_vote(sid: int, rnd: int, slot: int):
+    try:
+        async with SessionLocal() as s:
+            await s.execute(delete(models.Vote).where(models.Vote.session_id == sid,
+                                                      models.Vote.round == rnd,
+                                                      models.Vote.voter_slot == slot))
+            await s.commit()
+    except Exception:
+        log.exception("could not remove a late vote")
 
 
 async def _set_status(sid: int, status: str, winner: int | None = None):
@@ -52,6 +64,9 @@ class Game:
         self.winner, self.totals = None, None
         self.all_voted = asyncio.Event()
         self.inflight = 0  # vote saves in progress
+        self.claims: dict[int, set[int]] = {}  # round -> voters with a vote being saved or saved
+        self.vote_open = False    # new votes accepted
+        self.vote_sealed = True   # votes saved from now on are not counted
         self.idle = asyncio.Event()
         self.idle.set()
         self.task = None
@@ -137,26 +152,36 @@ class Game:
         await self.broadcast()
 
     async def cast_vote(self, slot: int, cand):
-        votes = self.votes.get(self.round, {})
+        """A vote is counted only after it was saved, and only while the round is still being counted.
+        So a counted vote is always a stored vote."""
+        rnd = self.round
+        votes = self.votes.get(rnd, {})
+        claims = self.claims.setdefault(rnd, set())
         # type check: JSON true/false would otherwise pass as 1/0
-        if self.phase != "vote" or type(cand) is not int or cand not in SLOTS or slot in votes:
+        if (self.phase != "vote" or not self.vote_open or type(cand) is not int or cand not in SLOTS
+                or slot in votes or slot in claims):
             return  # first vote counts, votes are final
-        votes[slot] = cand  # claim the slot before awaiting so a double send cannot vote twice
+        claims.add(slot)  # claim before awaiting so a double send cannot vote twice
         self.inflight += 1
         self.idle.clear()
         try:
-            await _save(models.Vote(session_id=self.id, round=self.round, voter_slot=slot, candidate_slot=cand))
+            await _save(models.Vote(session_id=self.id, round=rnd, voter_slot=slot, candidate_slot=cand))
         except Exception:
             log.exception("could not save vote")
-            votes.pop(slot, None)  # let the participant retry
+            claims.discard(slot)  # nothing was stored and nothing is counted: let the participant retry
             return
         finally:
             self.inflight -= 1
             if self.inflight == 0:
                 self.idle.set()
-        if len(votes) == PLAYERS:
-            self.all_voted.set()
-        await self.broadcast()
+        if self.round == rnd and not self.vote_sealed:
+            votes[slot] = cand
+            if len(votes) == PLAYERS:
+                self.all_voted.set()
+            await self.broadcast()
+        else:  # saved too late to be counted: remove it so the stored votes match the results
+            log.warning("vote of slot %s saved after the round was tallied; removing it", slot)
+            await _discard_vote(self.id, rnd, slot)
 
     # ---- game loop ----
     async def set_phase(self, phase: str, seconds: float):
@@ -205,23 +230,25 @@ class Game:
 
     async def vote_phase(self):
         self.all_voted.clear()
+        self.vote_open, self.vote_sealed = True, False
         await self.set_phase("vote", self.cfg.vote_seconds)
         tasks = [asyncio.create_task(self.bot_vote(s)) for s in self.bots]
         try:
             await asyncio.wait_for(self.all_voted.wait(), self.cfg.vote_seconds)
         except asyncio.TimeoutError:
             pass  # missing votes = abstentions
-
+        self.vote_open = False  # the deadline: no new votes
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        # a vote accepted just before the deadline may still be writing to the database:
-        # wait for it so the stored votes and the tally used for the results agree
+        # a vote accepted just before the deadline may still be writing to the database: give it a
+        # bounded time, so that it is both stored and counted
         if self.inflight:
             try:
-                await asyncio.wait_for(self.idle.wait(), 3)
+                await asyncio.wait_for(self.idle.wait(), VOTE_SAVE_GRACE)
             except asyncio.TimeoutError:
-                log.warning("vote save still running after the deadline")
+                log.warning("vote save still running after the grace period; it will not be counted")
+        self.vote_sealed = True
 
     async def bot_chat(self, slot: int):
         bot = self.bots[slot]
