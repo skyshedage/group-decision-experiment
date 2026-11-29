@@ -1,0 +1,12 @@
+# Number of participants is always 3: humans + ais must equal 3.
+# Presets (edit, then run: docker compose restart backend)
+#   3 humans:           humans: 3, ais: 0
+#   2 humans + 1 AI:    humans: 2, ais: 1
+#   1 human  + 2 AI:    humans: 1, ais: 2
+humans: 3
+ais: 0
+rounds: 2
+round_seconds: 60     # chat duration per round
+vote_seconds: 20      # max time to vote (ends early when everyone voted)
+results_seconds: 8    # how long intermediate results are shown
+early_vote: true      # true: an 'End discussion and go to voting' button; the round ends early only when ALL humans click it. false: timer only
