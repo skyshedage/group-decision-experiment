@@ -24,14 +24,11 @@ It was given `game.py` and `main.py` only. Checked against the code:
 
 - "A participant can act for another slot": not a defect. The slot is fixed by the token when the WebSocket connects; the client never sends a slot.
 - "WebSocket registration race with leaving the waiting room" and "early-end needs a lock": not applied. The server runs on one asyncio loop and those code paths have no await between the check and the update, so they cannot interleave.
-- "A vote accepted just before the deadline can finish saving after the vote phase ended": real, small. Fixed: the vote phase now waits (up to 3 s) for votes that are still being saved before the round is tallied, so the saved votes and the results always agree.
+- "A vote accepted just before the deadline can finish saving after the vote phase ended": real. My first fix was put in the wrong function and did nothing; a check with a slow-save test server showed it. Final change in `game.py`: a vote is counted only after it was saved; after the deadline no new votes are accepted, but a vote already being saved gets up to 3 s to finish and is then counted; a vote that needs longer is not counted and its row is deleted again. If saving fails, the vote is not counted and the participant can vote again.
 - "Bots may be recognisable by behaviour": true and already a documented limit (rule-based bots). Not a code bug.
 - Election order and the other files were not reviewed by it.
-Checked with a test server that delays every vote save (`scripts/slow_save_server.py`, `scripts/slow_save_check.py`, a human vote sent 0.2 s before the deadline, vote phase 3 s):
-- save delay 1.0 s, new code: results appear at 3.8 s and all 3 votes are in the database. The same test on the code before the fix: results at 2.8 s with only 2 votes in the database while the tally already counted the human's vote.
-- save delay 5.0 s, new code: the 3 s wait times out, a warning is logged, results appear at 6.0 s and the game goes on. The late vote is counted in memory but its database row is written later, so with a very slow database the two can still differ briefly.
-- no delay: unchanged (results at 2.7 s, 3 votes saved).
-This is a script check (SQLite), not part of pytest. After the fix pytest still gives 14 passed, and the three conditions were run again on PostgreSQL 16 with shortened timers.
+Tests added in `backend/tests/test_vote_persistence.py` (no database needed; 5 tests): counted only after saved; failed save is not counted and can be retried; a save that crosses the deadline is waited for (this test fails if the wait is removed or put in the wrong phase, checked); no new votes after the deadline; a save slower than the 3 s grace is not counted and its row is removed.
+Also checked with a test server that slows every vote save (`scripts/slow_save_server.py`, `scripts/slow_save_check.py`, SQLite, 1 human + 2 bots, human vote 0.3 s before the 3 s deadline): 1.0 s delay: results at 3.7 s with all 3 votes in the database; 5.0 s delay: results at 6.0 s, a warning logged, no vote counted and none left in the database; no delay: unchanged. Limits: if removing a too-late row itself fails, that row stays in the database although it was not counted (logged); the browser-level check ran on SQLite only. After the fix: pytest 19 passed; the three conditions and extra checks were run again on real PostgreSQL 16 with shortened timers.
 
 ## Review findings and what was done
 
@@ -52,7 +49,7 @@ Perplexity reported the Compose `service_healthy` setup, nginx WebSocket headers
 
 ## Verification
 
-- `pytest`: 14 passed.
+- `pytest`: 19 passed.
 - Backend against a real PostgreSQL 16 server: all three conditions (3 humans, 2 humans + 1 AI, 1 human + 2 AI) played end to end by scripted clients with shortened timers. Checks for waiting-room abandonment, JSON `true` and string votes, and the chat cooldown passed (`scripts/e2e_smoke.py` covers the basic game flow).
 - React UI driven in a real browser: join, chat, vote, intermediate results, final result (`docs/screenshots`).
 - `docker compose up --build` was not run where this was built (no Docker there). It was run by me on a Windows laptop with Docker Desktop: both images built, the app started on localhost:3000, three browser tabs joined, and one game with 3 humans reached the final result screen (`docs/screenshots/windows-docker-final-result.jpg`, Player B's view: all three players tied on 2 votes, Player A elected by the documented tie-break). Only that one client's screen was checked. The 2 humans + 1 AI and 1 human + 2 AI setups were not run under Docker.
