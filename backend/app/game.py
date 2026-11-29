@@ -51,6 +51,9 @@ class Game:
         self.phase, self.round, self.ends_at = "waiting", 0, 0.0
         self.winner, self.totals = None, None
         self.all_voted = asyncio.Event()
+        self.inflight = 0  # vote saves in progress
+        self.idle = asyncio.Event()
+        self.idle.set()
         self.task = None
         self.last_post: dict[int, float] = {}
         self.human_slots = set(self.free)
@@ -139,12 +142,18 @@ class Game:
         if self.phase != "vote" or type(cand) is not int or cand not in SLOTS or slot in votes:
             return  # first vote counts, votes are final
         votes[slot] = cand  # claim the slot before awaiting so a double send cannot vote twice
+        self.inflight += 1
+        self.idle.clear()
         try:
             await _save(models.Vote(session_id=self.id, round=self.round, voter_slot=slot, candidate_slot=cand))
         except Exception:
             log.exception("could not save vote")
             votes.pop(slot, None)  # let the participant retry
             return
+        finally:
+            self.inflight -= 1
+            if self.inflight == 0:
+                self.idle.set()
         if len(votes) == PLAYERS:
             self.all_voted.set()
         await self.broadcast()
@@ -193,6 +202,13 @@ class Game:
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        # a vote accepted just before the deadline may still be writing to the database:
+        # wait for it so the stored votes and the tally used for the results agree
+        if self.inflight:
+            try:
+                await asyncio.wait_for(self.idle.wait(), 3)
+            except asyncio.TimeoutError:
+                log.warning("vote save still running after the deadline")
 
     async def vote_phase(self):
         self.all_voted.clear()
