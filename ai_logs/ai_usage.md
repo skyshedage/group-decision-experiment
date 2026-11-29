@@ -27,7 +27,11 @@ It was given `game.py` and `main.py` only. Checked against the code:
 - "A vote accepted just before the deadline can finish saving after the vote phase ended": real, small. Fixed: the vote phase now waits (up to 3 s) for votes that are still being saved before the round is tallied, so the saved votes and the results always agree.
 - "Bots may be recognisable by behaviour": true and already a documented limit (rule-based bots). Not a code bug.
 - Election order and the other files were not reviewed by it.
-After the fix: pytest 14 passed and the three conditions were run again on PostgreSQL 16 with shortened timers.
+Checked with a test server that delays every vote save (`scripts/slow_save_server.py`, `scripts/slow_save_check.py`, a human vote sent 0.2 s before the deadline, vote phase 3 s):
+- save delay 1.0 s, new code: results appear at 3.8 s and all 3 votes are in the database. The same test on the code before the fix: results at 2.8 s with only 2 votes in the database while the tally already counted the human's vote.
+- save delay 5.0 s, new code: the 3 s wait times out, a warning is logged, results appear at 6.0 s and the game goes on. The late vote is counted in memory but its database row is written later, so with a very slow database the two can still differ briefly.
+- no delay: unchanged (results at 2.7 s, 3 votes saved).
+This is a script check (SQLite), not part of pytest. After the fix pytest still gives 14 passed, and the three conditions were run again on PostgreSQL 16 with shortened timers.
 
 ## Review findings and what was done
 
