@@ -1,0 +1,77 @@
+Summary: Points 1, 3 and 5 are correct. Point 2 is correct with optional additions. Point 4 needs a change.
+
+1) Compose service_healthy + pg_isready: correct.
+
+The Compose docs say condition accepts service_started or service_healthy. service_healthy waits for the dependency's healthcheck to report healthy. Their Postgres example uses pg_isready with CMD-SHELL 
+Docker: startup order
+.
+docker
+
+depends_on, healthcheck and build are all part of the service workload definition 
+Docker: services reference
+.
+docker
+
+I found nothing in the docs that treats --build differently. It only affects image building, so the health condition still applies on up.
+
+Your -U app -d app only works if POSTGRES_USER and POSTGRES_DB are both app. The docs example uses $${POSTGRES_USER} and $${POSTGRES_DB} instead.
+
+The docs example also sets interval, retries, start_period and timeout. You should set them too, because the defaults aren't tuned for Postgres startup.
+
+2) nginx WebSocket proxy: correct, with optional additions.
+
+The nginx docs require passing the Upgrade and Connection "upgrade" headers explicitly. They also say the connection closes after 60 seconds of silence unless you raise proxy_read_timeout or send ping frames 
+nginx: WebSocket proxying
+.
+nginx
+
+proxy_http_version 1.1 is fine. The nginx page now comments it out "before version 1.29.7", which suggests newer versions default to it. Keeping it is harmless.
+
+Missing, optional: the location /ws block itself isn't shown. A map $http_upgrade $connection_upgrade is only needed if the same location also serves plain HTTP. For a dedicated /ws path, a hardcoded "upgrade" is fine.
+
+Missing, optional: Host and X-Forwarded-* headers, which are commonly added. This comes from non-official guides, not the nginx docs.
+stackharbor
+
+With no URI in proxy_pass, the original /ws path is passed through unchanged. I didn't check that against the proxy_pass docs, so verify it there.
+
+3) SQLAlchemy async with asyncpg: correct.
+
+The SQLAlchemy asyncio docs use create_async_engine("postgresql+asyncpg://scott:tiger@localhost:5432/test") and async_sessionmaker(engine, expire_on_commit=False). They create tables with async with engine.begin() as conn: await conn.run_sync(Base.metadata.create_all) 
+SQLAlchemy asyncio
+.
+sqlalchemy
+
+The official example does the same 
+async_orm example
+.
+sqlalchemy
+
+The expire_on_commit=False setting stops attributes expiring after commit. Without it, later attribute access would trigger an implicit synchronous load.
+
+4) FastAPI WebSocket loop: needs change.
+
+accept() followed by a receive_json() loop that catches WebSocketDisconnect is the documented pattern. Starlette says receive methods may raise WebSocketDisconnect 
+Starlette: WebSockets
+.
+starlette
+
+Sending on an already-closed socket is different. Starlette's send() raises a plain RuntimeError in that case. This is reported in a Starlette discussion and an issue proposing WebSocketDisconnect instead.
+github
++1
+
+The official Starlette docs page I retrieved doesn't document the RuntimeError behaviour. The evidence is from issue threads, not the docs.
+
+I couldn't confirm that the proposed change has shipped. Catching only WebSocketDisconnect around send_* calls is therefore unsafe. Wrap sends in try/except (WebSocketDisconnect, RuntimeError), or handle the disconnect from the receive loop.
+
+5) Vite WebSocket proxy: correct.
+
+The Vite docs show a WebSocket proxy entry with a ws:// target and ws: true 
+Vite: server options
+.
+vite
+
+Your /ws key matches any request path that starts with /ws.
+
+The docs example also sets rewriteWsOrigin: true. That's optional. The docs warn that Vite doesn't check the origin of proxied WebSocket requests, so your backend should check it.
+
+30 sources

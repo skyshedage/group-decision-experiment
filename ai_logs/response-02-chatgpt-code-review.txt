@@ -1,0 +1,718 @@
+Independent code review
+
+Scope: Full supplied codebase Verdict: Changes required
+
+Overall assessment: This is a good, pragmatic foundation for a 4-hour take-home project. The architecture is understandable, the game loop is server-authoritative, participant identities are neutral, and the voting logic is separated into a testable module.
+
+However, there are several genuine correctness issues, particularly around concurrency, matchmaking, voting deadlines, persistence and reconnection.
+
+I would not rewrite this project. I would fix the high-severity issues below and add a small set of tests.
+
+1. Findings ordered by severity
+P1 — High severity: Fix before submission
+
+1. Duplicate join requests can start games with missing humans
+
+Critical frontend/src/App.jsx — useGame().join()
+
+The Join button remains enabled while the POST request is pending. A double-click or repeated request creates multiple human participants.
+
+Example with humans: 3:
+
+First request reserves Player A.
+
+Second request reserves Player B.
+
+Third request reserves Player C and starts the game.
+
+One actual person can therefore start a supposedly three-human experiment.
+
+Suggested fix:
+
+Add an isJoining state and disable the button while joining.
+
+Consider backend idempotency as well, so repeated requests from the same client cannot reserve multiple slots.
+
+Add a test that submits two simultaneous join requests from one client.
+
+2. No protection against slow WebSocket clients blocking the game loop
+
+High backend/app/game.py — broadcast(), set_phase()
+
+Python
+Run
+for slot, sockets in list(self.conns.items()):
+    for ws in list(sockets):
+        await ws.send_json(self.snapshot(slot))
+
+Broadcasts are sequential. A slow or unresponsive WebSocket can delay every subsequent participant's update and, more importantly, delay phase transitions.
+
+The timers are started after set_phase() finishes broadcasting. Consequently, the advertised 60-second discussion can actually last longer than 60 seconds.
+
+Suggested fix:
+
+Broadcast concurrently using asyncio.gather().
+
+Apply a timeout to individual WebSocket sends.
+
+Ensure phase deadlines are established independently of broadcast completion.
+
+3. Messages and votes can become inconsistent between memory and PostgreSQL
+
+High backend/app/game.py — post(), cast_vote()
+
+For example:
+
+Python
+Run
+votes[slot] = cand
+await _save(models.Vote(...))
+
+The in-memory vote is recorded before the database commit succeeds.
+
+If PostgreSQL becomes unavailable or the transaction fails:
+
+The vote remains in memory.
+
+The database does not contain it.
+
+The participant may be unable to vote again.
+
+The experiment can finish with results that do not match persisted records.
+
+The same general problem exists with self.messages.append() before _save().
+
+Suggested fix:
+
+Either:
+
+Persist successfully before committing the corresponding in-memory state, or
+
+Implement explicit rollback of in-memory changes when persistence fails.
+
+For votes, also ensure that the unique database constraint and in-memory first-vote-wins rule remain consistent.
+
+4. No protection against invalid participant identifiers and malformed vote types
+
+High backend/app/game.py — handle(), cast_vote()
+
+Python
+Run
+if self.phase != "vote" or cand not in SLOTS or slot in votes:
+    return
+
+Python considers True == 1 and False == 0.
+
+Therefore, a client can submit:
+
+JSON
+{"type": "vote", "candidate": true}
+
+This is accepted as a vote for Player B.
+
+There is also no explicit slot validation inside the action methods.
+
+Suggested fix:
+
+Python
+Run
+if type(cand) is not int or cand not in SLOTS:
+    return
+
+
+if type(slot) is not int or slot not in SLOTS:
+    return
+
+Validate incoming message types and payloads explicitly, preferably with Pydantic models.
+
+5. Game state is entirely volatile despite PostgreSQL persistence
+
+High backend/app/game.py, backend/app/main.py
+
+The database stores sessions, participants, messages and votes, but the actual game state lives in Python memory:
+
+Python
+Run
+self.messages = []
+self.votes = {}
+self.tokens = {}
+
+After a backend restart:
+
+All active games are marked aborted.
+
+All participant tokens become invalid.
+
+Finished games cannot be reconnected to.
+
+Persisted messages and votes cannot reconstruct a playable session.
+
+The startup code explicitly marks unfinished sessions as aborted.
+
+This is not necessarily a violation for a four-hour prototype, but it is an important reliability limitation.
+
+Suggested fix:
+
+For this assignment, I would keep the single-worker architecture and document that backend restarts terminate active experiments. At minimum, provide a clear recovery message and preserve completed results if they are intended to remain accessible.
+
+P2 — Medium severity: Important requirement and correctness gaps
+
+6. Human waiting-room abandonment can permanently occupy slots
+
+backend/app/game.py — Manager.join(), Game.add_human()
+
+A human reserves a slot immediately upon joining. There is no expiration or abandonment mechanism.
+
+If someone joins and closes the browser before the other humans arrive, their slot remains occupied indefinitely.
+
+With three required humans, the other two participants can wait forever.
+
+Suggested fix: Add a waiting-room timeout or reservation expiration mechanism. Release abandoned slots only before the game starts. Be careful not to release slots merely because a running participant temporarily disconnects.
+
+7. AI behaviour can make participant type identifiable
+
+backend/app/bots.py — RuleBasedBot
+
+The brief requires participants not to know whether others are human or AI.
+
+The backend correctly hides kind, but the bots use a small collection of repetitive, generic messages:
+
+Python
+Run
+OPENERS = ["hi all", "hello", "hey everyone", ...]
+
+They also tend to vote based on message activity.
+
+This creates a behavioural fingerprint that could allow participants to guess who is AI.
+
+Suggested fix:
+
+Expand the response templates.
+
+Introduce contextual variation.
+
+Avoid excessively predictable timing and voting.
+
+Document explicitly that the experiment hides participant types, but does not guarantee that AI behaviour is indistinguishable from human behaviour.
+
+This is a research-validity risk, not a security vulnerability.
+
+8. WebSocket authentication tokens are passed through URL query parameters
+
+backend/app/main.py — /ws
+
+Python
+Run
+entry = websocket.app.state.manager.tokens.get(token)
+
+The frontend connects using:
+
+JavaScript
+new WebSocket(`${proto}://${location.host}/ws?token=${token}`);
+
+The token is a bearer credential. Query parameters can appear in reverse-proxy access logs and other diagnostic logs.
+
+Suggested fix: Pass the token through a WebSocket authentication message or an appropriately configured WebSocket subprotocol. Avoid logging credentials.
+
+9. No explicit rate limiting for chat messages
+
+backend/app/game.py — post()
+
+The 280-character limit is useful, but there is no message-frequency limit.
+
+A participant can continuously send messages, potentially flooding:
+
+Other participants' interfaces.
+
+The in-memory message list.
+
+PostgreSQL.
+
+WebSocket broadcasts.
+
+Suggested fix: Introduce a simple per-slot cooldown, for example one message every 1–2 seconds. Consider a maximum number of messages per round.
+
+10. The final results are not persisted as a complete election record
+
+backend/app/game.py — run()
+
+The winner is persisted in GameSession.winner_slot, and individual votes are persisted in Vote.
+
+However, the final aggregated totals and election metadata are only stored in memory:
+
+Python
+Run
+self.winner, self.totals = result.winner, result.totals
+
+This makes it impossible to retrieve the complete final results from the database without recalculating them.
+
+Suggested fix: Either calculate totals from persisted votes when retrieving results, or persist the final election result and tie-break information.
+
+11. No explicit handling of simultaneous connections using the same token
+
+backend/app/main.py — ws()
+
+A token can establish multiple WebSocket connections. Both connections are registered under the same participant slot.
+
+This can cause duplicate interfaces for one participant, confusing reconnection behaviour, and unexpected simultaneous actions.
+
+Suggested fix: Either allow multiple connections intentionally and document the behaviour, or enforce one active connection per participant, replacing the old connection when a new one authenticates.
+
+12. Configuration validation is incomplete
+
+backend/app/config.py — Config.__post_init__()
+
+The validation checks participant counts and minimum durations, but does not explicitly check:
+
+That configuration values are integers.
+
+That values are not booleans.
+
+That unsupported configuration keys are handled with useful errors.
+
+For example, YAML can interpret true as a boolean.
+
+Suggested fix: Use Pydantic settings or explicit type validation. Add clear error messages identifying the invalid configuration field.
+
+P3 — Lower severity: Polish and maintainability
+
+13. No automated tests are supplied
+
+Files: backend/ (missing test suite)
+
+The voting module is deliberately isolated for testing, which is good, but there are no tests demonstrating that the experiment works correctly.
+
+I would add:
+
+Test
+
+	
+
+Expected behaviour
+
+
+
+
+3 humans
+
+	
+
+Game starts after third human joins
+
+
+
+
+2 humans + 1 AI
+
+	
+
+Game starts after second human joins
+
+
+
+
+1 human + 2 AI
+
+	
+
+Game starts immediately
+
+
+
+
+First vote
+
+	
+
+Subsequent vote from same player rejected
+
+
+
+
+Missing votes
+
+	
+
+Abstentions count as zero
+
+
+
+
+Final-round tie
+
+	
+
+Total votes across rounds decide
+
+
+
+
+Overall tie
+
+	
+
+Player A wins
+
+
+
+
+Chat timeout
+
+	
+
+Voting phase starts
+
+
+
+
+Backend restart
+
+	
+
+Old unfinished session becomes aborted
+
+Suggested fix: Add pytest and pytest-asyncio. Prioritize unit tests for voting.py and integration tests for matchmaking and phase transitions.
+
+14. No user-facing documentation of election rules and AI behaviour
+
+Files: backend/app/voting.py, backend/app/bots.py, missing README.md
+
+The tie-break rule is documented in a Python docstring, and the AI implementation is described in comments.
+
+However, the assignment explicitly requests documented tie-breaking and AI behaviour.
+
+Suggested fix: Add a concise README covering:
+
+How to launch the application.
+
+How to switch between the three configurations.
+
+Election and tie-break rules.
+
+Self-voting and abstentions.
+
+AI message and voting behaviour.
+
+What happens when participants disconnect.
+
+What happens when the backend restarts.
+
+15. Frontend does not distinguish connection failures from a waiting session
+
+frontend/src/App.jsx — useGame(), App()
+
+The frontend displays Connecting… whenever a token exists but no state has arrived.
+
+If the backend becomes unavailable, the reconnect loop continues indefinitely without informing the participant.
+
+Suggested fix: Add connection state (connecting, connected, disconnected) and display a reconnecting message. Consider a maximum retry interval with exponential backoff.
+
+16. Message list uses array indexes as React keys
+
+frontend/src/App.jsx — Chat()
+
+JavaScript
+{s.messages.map((m, i) => (
+    <div key={i}>
+
+This is not immediately breaking because messages are append-only, but stable message IDs would be preferable, particularly if message history is later loaded from PostgreSQL.
+
+Suggested fix: Return database message IDs or generate unique message IDs when creating messages.
+
+2. Requirement compliance matrix
+
+Brief requirement
+
+	
+
+Assessment
+
+
+
+
+Three participants
+
+	
+
+Implemented
+
+
+
+
+Neutral Player A/B/C identities
+
+	
+
+Implemented
+
+
+
+
+Hide human/AI metadata
+
+	
+
+Implemented
+
+
+
+
+Three configurable participant presets
+
+	
+
+Implemented
+
+
+
+
+Waiting room for human participants
+
+	
+
+Incomplete
+
+
+
+
+Two timed discussion rounds
+
+	
+
+Implemented
+
+
+
+
+Real-time text discussion
+
+	
+
+Implemented
+
+
+
+
+Voting after each round
+
+	
+
+Implemented
+
+
+
+
+Early voting completion
+
+	
+
+Implemented
+
+
+
+
+Final results visible to everyone
+
+	
+
+Implemented
+
+
+
+
+Decision Maker selection
+
+	
+
+Implemented
+
+
+
+
+Tie-break documentation
+
+	
+
+Partial
+
+
+
+
+AI behaviour documentation
+
+	
+
+Partial
+
+
+
+
+PostgreSQL persistence
+
+	
+
+Partial
+
+
+
+
+Docker one-command startup
+
+	
+
+Supported
+
+The biggest functional gap is waiting-room abandonment. The biggest architectural limitation is that persistence does not translate into recoverable game state.
+
+3. What I would fix within the 4-hour limit
+
+I would avoid introducing Redis, distributed workers, a new architecture, or unnecessary abstractions.
+
+My recommended order:
+
+Priority
+
+	
+
+Work
+
+	
+
+Estimated time
+
+
+
+
+1
+
+	
+
+Prevent duplicate join requests
+
+	
+
+15 min
+
+
+
+
+2
+
+	
+
+Fix broadcast blocking and phase timing
+
+	
+
+25 min
+
+
+
+
+3
+
+	
+
+Fix database/in-memory consistency
+
+	
+
+25 min
+
+
+
+
+4
+
+	
+
+Validate incoming WebSocket payloads
+
+	
+
+15 min
+
+
+
+
+5
+
+	
+
+Handle waiting-room abandonment
+
+	
+
+20 min
+
+
+
+
+6
+
+	
+
+Add voting and matchmaking tests
+
+	
+
+40 min
+
+
+
+
+7
+
+	
+
+Add README and AI behaviour documentation
+
+	
+
+20 min
+
+
+
+
+8
+
+	
+
+Improve reconnect and connection handling
+
+	
+
+20 min
+
+Estimates are approximate; testing and debugging may take additional time.
+
+4. Final reviewer verdict
+7/10
+
+Good take-home foundation, but not quite submission-ready.
+
+Architecture: 8/10
+
+Requirement coverage: 8/10
+
+Concurrency and reliability: 5/10
+
+Security: 6/10
+
+Testing: 3/10
+
+Maintainability: 8/10
+
+Three things I would absolutely not change
+
+Voting logic separation: voting.py is clean and independently testable. Keep it.
+
+Server-authoritative game state: Correct architectural choice for a timed multiplayer experiment.
+
+Single-worker approach: Entirely reasonable for this assignment. Do not introduce Redis just to make it distributed.
+
+Review limitations
+
+This is a static review of the supplied source, not an executed test or Docker build. Some files are missing, notably backend/app/db.py, dependency manifests, frontend package configuration and tests. Consequently, I cannot independently verify database session configuration, dependency compatibility or successful container startup.
+
+My recommendation: Fix findings 1–5, add the basic tests, and document the experiment. That would make this a considerably stronger submission without exceeding the spirit of the four-hour assignment.

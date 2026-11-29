@@ -1,0 +1,7 @@
+Please verify these technical points against the official documentation and cite the doc pages. Answer each as: correct / incorrect / needs change, with the documented reason.
+1) Docker Compose: in a service I use `depends_on: db: condition: service_healthy` together with a `healthcheck` on the postgres:16-alpine service using `test: ["CMD-SHELL", "pg_isready -U app -d app"]`. Is this valid in the current Compose Specification, and does `docker compose up --build` honour it?
+2) nginx reverse proxy for a FastAPI WebSocket at path /ws: `proxy_http_version 1.1; proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade"; proxy_read_timeout 3600s;` with `proxy_pass http://backend:8000;` (no URI part). Is that the documented way to proxy WebSockets? Anything missing?
+3) SQLAlchemy 2.x async with asyncpg: URL form `postgresql+asyncpg://user:pass@host:5432/db`, `create_async_engine`, `async_sessionmaker(engine, expire_on_commit=False)`, and creating tables with `async with engine.begin() as conn: await conn.run_sync(Base.metadata.create_all)`. Correct per the docs?
+4) FastAPI WebSockets: `await websocket.accept()`, then `await websocket.receive_json()` in a loop, catching `WebSocketDisconnect`. Is a closed connection while sending raising `RuntimeError` or another exception in current Starlette versions?
+5) Vite dev server proxy config for a WebSocket: `server.proxy: {"/ws": {target: "ws://localhost:8000", ws: true}}`. Correct?
+Keep the answer short and cite sources.
