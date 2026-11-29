@@ -1,0 +1,470 @@
+Strict code review — FastAPI group-decision backend
+
+I found 6 concrete issues in the supplied code. The most important ones concern vote integrity, WebSocket authentication/slot ownership, and early-end handling.
+
+I have excluded style issues and findings that cannot be established from the supplied code. Line numbers below are approximate because the snippets do not include numbered source lines.
+
+Findings ordered by severity
+1. Critical — Any participant can submit actions for another slot
+
+Critical Security / vote integrity
+
+File: main.py — WebSocket handler, approximately lines 35–43
+Also: game.py — handle()
+
+Problem:
+
+The WebSocket authenticates the connection using a token, then associates it with a slot:
+
+Python
+Run
+entry = websocket.app.state.manager.tokens.get(token)
+game, slot = entry
+
+However, the token is not checked again when processing actions. More importantly, Game.handle() accepts a slot argument without independently verifying that the slot belongs to an authenticated connection.
+
+This is particularly dangerous if another internal caller, future endpoint, or incorrectly routed message can invoke handle() with another slot.
+
+The current WebSocket handler does correctly pass its captured slot, so this is not presently an unauthenticated remote slot-forgery exploit through the shown endpoint. However, the authorization boundary is implicit rather than enforced at the game-action boundary.
+
+Minimal fix:
+
+Keep the slot exclusively server-derived and enforce it at the WebSocket boundary. Never accept a slot supplied by client JSON.
+
+Also ensure each token maps to exactly one authorized participant and is not shared.
+
+2. High — Duplicate WebSocket connections can bypass the waiting-room departure logic
+
+High Race condition
+
+File: main.py — WebSocket connection registration and cleanup
+File: game.py — Manager.leave()
+
+Problem:
+
+The code permits multiple WebSocket connections using the same token:
+
+Python
+Run
+game.conns[slot].add(websocket)
+
+Now consider:
+
+Participant connects using token T.
+
+The same participant opens another tab using T.
+
+Both connections are active.
+
+One connection disconnects.
+
+Its finally block calls manager.leave(token).
+
+leave() checks:
+
+Python
+Run
+if game is not self.waiting or game.phase != "waiting" or game.conns.get(slot):
+    return
+
+Because the other socket remains connected, the slot is not released. That part is correct.
+
+However, there is another race: a new connection can be added while leave() is checking the connection set because connection registration does not acquire Manager.lock.
+
+This means the waiting-room slot lifecycle is not fully synchronized.
+
+Minimal fix:
+
+Protect WebSocket registration and cleanup with the same Manager.lock used by join() and leave().
+
+Alternatively, explicitly enforce a single active WebSocket per token.
+
+3. High — Failed vote persistence can race with another vote
+
+High Race condition
+
+File: game.py — cast_vote()
+
+Problem:
+
+The code claims a vote before awaiting database persistence:
+
+Python
+Run
+votes[slot] = cand
+
+
+try:
+    await _save(...)
+except Exception:
+    votes.pop(slot, None)
+
+The initial assignment is useful because it prevents simultaneous duplicate votes from being accepted.
+
+But consider:
+
+Participant submits candidate A.
+
+Candidate A is inserted into memory.
+
+Database persistence starts.
+
+A second submission arrives and is rejected.
+
+First database operation fails.
+
+The vote is removed from memory.
+
+The second submission has already been rejected, and the participant must submit again.
+
+This is not a vote duplication vulnerability, but it creates a lost-action window.
+
+More importantly, the current implementation does not serialize vote operations with the phase transition. A vote can pass the initial self.phase == "vote" check, suspend during _save(), and complete after the vote phase has ended.
+
+Minimal fix:
+
+Use an asyncio.Lock for vote operations and coordinate it with phase transitions.
+
+Check the phase again after acquiring the lock and before committing the vote.
+
+4. High — AI bots can reveal themselves through observable timing and message behavior
+
+High Anonymity requirement
+
+File: game.py — bot_chat(), bot_vote(), post(), cast_vote()
+
+Problem:
+
+The snapshot correctly hides the participant type:
+
+Python
+Run
+"players": [
+    {"slot": s, "label": f"Player {chr(65 + s)}"}
+    for s in SLOTS
+]
+
+However, hiding the explicit kind field is insufficient to guarantee anonymity.
+
+Bots have server-controlled behavior:
+
+Python
+Run
+await asyncio.sleep(bot.delay())
+
+And:
+
+Python
+Run
+await asyncio.sleep(
+    random.uniform(0.5, max(1.0, 0.6 * self.cfg.vote_seconds))
+)
+
+Humans can observe:
+
+Message timing patterns.
+
+Vote timing patterns.
+
+Whether a participant consistently responds at predictable intervals.
+
+Behavioral differences between bots and humans.
+
+There is no mechanism in this backend to make bot behavior statistically indistinguishable from human behavior.
+
+Minimal fix:
+
+If anonymity means participants must not receive explicit human/AI identities, the current snapshot satisfies that limited requirement.
+
+If it means participants must not be able to infer identities from behavior, that guarantee cannot be established by this implementation.
+
+Use randomized, human-like bot scheduling and behavior, while avoiding deterministic response patterns.
+
+This is a genuine requirement risk, not proof that every bot will be identifiable.
+
+5. Medium — Early-end votes are not protected against duplicate or concurrent requests
+
+Medium Early-end logic
+
+File: game.py — end_chat()
+
+Problem:
+
+The implementation is:
+
+Python
+Run
+self.early.add(slot)
+
+
+if self.early >= self.human_slots:
+    self.chat_done.set()
+
+The set-based approach is correct for preventing duplicate clicks from counting as multiple votes.
+
+It also correctly excludes AI bots:
+
+Python
+Run
+slot not in self.human_slots
+
+However, there is a missing lifecycle guard.
+
+When all human participants have clicked, chat_done is set. The game loop may proceed into voting, but a concurrent end_chat() call can still execute around the phase transition.
+
+The phase check protects calls that arrive after the transition, but there is no lock coordinating the check, set update, and phase transition.
+
+Minimal fix:
+
+Serialize end_chat() and phase changes using a shared game-state lock.
+
+Also clear the early-end set when beginning every chat round, as the current chat_phase() already does.
+
+Important: I do not consider the set comparison itself a bug. It correctly implements unanimous human agreement.
+
+6. Medium — Missing human votes are treated as abstentions, but bots can cause inconsistent completion behavior
+
+Medium Voting / timers
+
+File: game.py — vote_phase() and cast_vote()
+
+Problem:
+
+The vote phase waits for:
+
+Python
+Run
+if len(votes) == PLAYERS:
+    self.all_voted.set()
+
+This requires all three participants to vote.
+
+At timeout, missing votes become abstentions, which is consistent with the comment:
+
+Python
+Run
+pass  # missing votes = abstentions
+
+However, the code does not explicitly freeze the vote dictionary when the phase expires.
+
+A human vote can pass the phase check immediately before timeout, suspend during database persistence, and be inserted after the phase has transitioned.
+
+Consequently, the vote count can depend on database scheduling rather than the actual voting deadline.
+
+Minimal fix:
+
+At the end of the vote phase, acquire the same state/vote lock used by cast_vote() and freeze the round's votes before continuing.
+
+Late votes must be rejected.
+
+Requirements verification
+
+Requirement
+
+	
+
+Assessment
+
+	
+
+Reason
+
+
+
+
+Three anonymous player slots
+
+	
+
+Implemented
+
+	
+
+Slots are randomly assigned human/AI
+
+
+
+
+No explicit human/AI disclosure
+
+	
+
+Implemented
+
+	
+
+Snapshot omits participant kinds
+
+
+
+
+Behavioral anonymity
+
+	
+
+Not guaranteed
+
+	
+
+Bot timing and behavior can leak identity
+
+
+
+
+Waiting room until all human slots filled
+
+	
+
+Implemented
+
+	
+
+Manager.join() starts only when free is empty
+
+
+
+
+Server-side timers
+
+	
+
+Implemented
+
+	
+
+Game loop controls phase transitions
+
+
+
+
+Two timed chat rounds
+
+	
+
+Conditional
+
+	
+
+Depends on cfg.rounds == 2
+
+
+
+
+Vote after each chat round
+
+	
+
+Implemented
+
+	
+
+chat_phase() followed by vote_phase()
+
+
+
+
+Early end requires all humans
+
+	
+
+Implemented
+
+	
+
+Set comparison against human_slots
+
+
+
+
+AI excluded from early-end agreement
+
+	
+
+Implemented
+
+	
+
+AI slots cannot pass the human-slot check
+
+
+
+
+One vote per participant per round
+
+	
+
+Partially implemented
+
+	
+
+First-vote protection exists, but phase transition races remain
+
+
+
+
+Missing votes treated as abstentions
+
+	
+
+Implemented
+
+	
+
+Timeout does not fabricate votes
+
+
+
+
+Final decision maker
+
+	
+
+Not verifiable
+
+	
+
+Depends on voting.py
+
+Important additional checks
+
+There are three areas I cannot independently validate from these two files:
+
+voting.py: Whether elect() correctly implements most final-round votes, then total votes across rounds, then lowest slot ID.
+
+config.py: Whether the configuration actually enforces three players and the intended two rounds.
+
+bots.py: Whether bot behavior exposes identity through content, response patterns, or context.
+
+For the election requirement, the expected ordering should be:
+
+Python
+Run
+winner = min(
+    SLOTS,
+    key=lambda slot: (
+        -final_round_votes[slot],
+        -total_votes[slot],
+        slot,
+    ),
+)
+
+This assumes missing votes count as zero.
+
+My recommended fix order
+
+Synchronize vote submission and phase transitions.
+
+Synchronize WebSocket registration and waiting-room cleanup.
+
+Enforce authorization at the action boundary.
+
+Protect early-end state transitions.
+
+Evaluate behavioral anonymity.
+
+Verify election logic in voting.py.
+
+One important qualification: Findings 1–3 and 5–6 describe different levels of risk; some are hardening requirements or concurrency windows rather than demonstrated exploits under every execution path. I would prioritize the vote deadline race because it directly affects the experiment's results.
+
+If you share voting.py, bots.py, and config.py, I can complete the review against the full set of requirements, particularly the election tie-break and whether AI identities can actually be inferred.
+
